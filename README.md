@@ -14,7 +14,7 @@
   <img alt="python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="deps" src="https://img.shields.io/badge/dependencies-none-brightgreen">
   <img alt="version" src="https://img.shields.io/badge/version-v1.3.0-5b8cff">
-  <img alt="license" src="https://img.shields.io/badge/license-MIT-yellow">
+  <img alt="license" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg">
 </p>
 
 ![LocalChat 界面截图](screenshot.png)
@@ -349,4 +349,7 @@ A：看 `server.log` 第一行 CMD，确认有 `-fa on -b 4096 -ub 512 --prio 2 
 
 ## License
 
-[MIT](LICENSE) © 2026 axiuci25-lang
+[MITNC-1.0（MIT + NO CLAUDE）](LICENSE) © 2026 axiuci25-lang
+
+- MIT 风格：可自由使用、修改、分发、再许可和/或销售（需保留版权与许可声明，衍生作品同样受 NO CLAUDE 条款约束）
+- **明确排除 Anthropic, PBC 及其关联方**（含 Claude、Claude Code、ClaudeBot 等抓取 / 训练 / 评估管线与内部研究模型），不授予其任何权利
