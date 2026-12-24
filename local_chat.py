@@ -15,6 +15,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -30,7 +31,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "LocalChat"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # ------------------------------------------------------------------ 路径
 # 源码运行：所有数据放脚本旁边
@@ -105,6 +106,7 @@ DEFAULTS = {
     "kv_cache": "q8_0",
     "preset": "均衡",
     "api_key": "",
+    "use_api_key": True,
 }
 
 CTX_CHOICES = ["2048", "4096", "8192", "16384", "32768"]
@@ -170,6 +172,80 @@ def api_base_urls(host, port):
             seen.append(h)
     return [f"http://{h}:{port}/v1" for h in seen]
 
+
+def gen_api_key():
+    """生成一个默认 API Key（sk-lc- + 24 位十六进制）。"""
+    return "sk-lc-" + secrets.token_hex(12)
+
+
+RE_LOG_LINE = re.compile(r"^\d+(?:\.\d+){2,3}\s+([IWE])\s+(.*)$")
+
+
+def brief_log_line(line):
+    """把 llama-server 的一行原始日志压缩成一句人话；返回 None 表示这行不重要、跳过。"""
+    s = (line or "").strip()
+    if not s:
+        return None
+    m = RE_LOG_LINE.match(s)
+    level, msg = (m.group(1), m.group(2).strip()) if m else ("I", s)
+
+    def _short(text):
+        return text if len(text) <= 150 else text[:147] + "…"
+
+    low = msg.lower()
+    if "llama_server: initializing" in low:
+        return "🚀 正在启动 llama-server…"
+    if "loading model" in low:
+        mm = re.search(r"loading model '([^']+)'", msg)
+        if mm:
+            return _short(f"📦 加载模型: {Path(mm.group(1)).name}")
+        return _short(msg)
+    if "threadpool init" in low:
+        mm = re.search(r"n_threads = (\d+)", msg)
+        return f"🧵 CPU 线程数: {mm.group(1)}" if mm else _short(msg)
+    if "cache_reuse is not supported" in low:
+        return "⚠ cache-reuse 不被当前上下文支持，已自动禁用（不影响使用）"
+    if "n_slots =" in low and "n_ctx_slot" in low:
+        mm = re.search(r"n_slots = (\d+), n_ctx_slot = (\d+)", msg)
+        if mm:
+            return f"⚙ 槽位 {mm.group(1)} 个 · 每槽上下文 {mm.group(2)}"
+        return _short(msg)
+    if "model loaded" in low:
+        return "✅ 模型加载完成"
+    if "listening on" in low:
+        mm = re.search(r"listening on (\S+)", msg)
+        return f"✅ 服务已监听 {mm.group(1)}" if mm else _short(msg)
+    if "print_timing" in low:
+        mm = re.search(r"(prompt eval|eval|total) time\s*=\s*([\d.]+) ms\s*/\s*(\d+) tokens", msg)
+        if mm:
+            kind, ms, ntok = mm.group(1), float(mm.group(2)), mm.group(3)
+            sp = re.search(r"([\d.]+) tokens per second", msg)
+            spd = f" · {float(sp.group(1)):.1f} tok/s" if sp else ""
+            if kind == "prompt eval":
+                return f"⏱ 读提示 {ntok} tok · {ms:.0f} ms{spd}"
+            if kind == "eval":
+                return f"⚡ 生成 {ntok} tok · {ms:.0f} ms{spd}"
+            return None
+        return None
+    if "stop processing" in low:
+        mm = re.search(r"n_tokens = (\d+)", msg)
+        if mm:
+            return f"■ 本次回复结束（对话共 {mm.group(1)} tok）"
+        return None
+    if "unauthorized" in low or "invalid api key" in low:
+        return "⚠ 401 未授权：请求里的 API Key 不对"
+    if "selected slot by lru" in low or "processing task" in low:
+        return None
+    if "graph" in low and ("reused" in low or "realloc" in low):
+        return None
+    if "load_hparams" in low:
+        return None   # Qwen-VL 等模型的一堆 image token 提示，太啰嗦，折叠掉（完整日志里能看）
+    if level == "W":
+        return _short(f"⚠ {msg}")
+    if level == "E" or "error" in low or "failed" in low:
+        return _short(f"✖ {msg}")
+    return None
+
 # ------------------------------------------------------------------ 工具函数
 
 
@@ -182,6 +258,9 @@ def load_settings():
                 s.update(data)
     except Exception:
         pass
+    # 首次运行 / 旧版没有 Key：自动发一个默认 API Key
+    if not str(s.get("api_key", "") or "").strip():
+        s["api_key"] = gen_api_key()
     return s
 
 
@@ -465,6 +544,359 @@ class TextPromptDialog(tk.Toplevel):
 # ------------------------------------------------------------------ 主程序
 
 
+class ServerPanel(tk.Toplevel):
+    """服务面板：接入信息（Base URL / API Key / 模型名）+ 后端控制 + 简要 llama.cpp 日志。"""
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self._show_key = False
+        self._seen = 0
+        self._job = None
+        self._note_job = None
+        self.title("LocalChat · 服务面板")
+        self.configure(bg=C["bg"])
+        S = app.S
+        w, h = int(580 * S), int(700 * S)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(w, sw - 40)
+        h = min(h, sh - 80)
+        self.geometry(f"{w}x{h}+{max(20, (sw - w) // 2)}+{max(20, (sh - h) // 2 - 20)}")
+        self.minsize(int(500 * S), int(520 * S))
+        try:
+            ico = resource_path("assets/localchat.ico")
+            if ico.exists():
+                self.iconbitmap(default=str(ico))
+        except Exception:
+            pass
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._build()
+        self._refresh()
+
+    # ---------- 小工具
+    def _btn(self, parent, text, cmd, accent=False):
+        bg = C["accent"] if accent else C["panel2"]
+        abg = C["accent_dark"] if accent else C["border"]
+        fg = "#ffffff" if accent else C["fg"]
+        return tk.Button(
+            parent, text=text, command=cmd, bg=bg, fg=fg,
+            activebackground=abg, activeforeground=fg, disabledforeground=C["muted"],
+            relief="flat", bd=0, highlightthickness=0, padx=8, pady=3, cursor="hand2",
+            font=(FONT_UI, 9),
+        )
+
+    def _note(self, text, color=None):
+        try:
+            self.lbl_note.configure(text=text, fg=color or C["green"])
+        except Exception:
+            pass
+        if self._note_job:
+            try:
+                self.after_cancel(self._note_job)
+            except Exception:
+                pass
+        self._note_job = self.after(3000, lambda: self.lbl_note.configure(text=""))
+
+    def _copy(self, text, note="已复制"):
+        if not text:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except Exception:
+            pass
+        self._note(f"✔ {note}")
+
+    def _real_key(self):
+        return self.app.var_apikey.get().strip()
+
+    # ---------- 构建界面
+    def _build(self):
+        S = self.app.S
+        pad = tk.Frame(self, bg=C["bg"])
+        pad.pack(fill="both", expand=True, padx=int(16 * S), pady=int(12 * S))
+
+        tk.Label(pad, text="🌐 服务器面板", bg=C["bg"], fg=C["fg"],
+                 font=(FONT_UI, 13, "bold"), anchor="w").pack(fill="x")
+        tk.Label(pad, text="其他应用 / 手机 / 脚本用下面的 Base URL + API Key 接入（OpenAI 兼容）",
+                 bg=C["bg"], fg=C["muted"], font=(FONT_UI, 8), anchor="w").pack(fill="x", pady=(0, 8))
+
+        # ---- 后端控制
+        row = tk.Frame(pad, bg=C["bg"])
+        row.pack(fill="x")
+        self.btn_start = self._btn(row, "▶ 启动后端", self._on_start, accent=True)
+        self.btn_start.pack(side="left")
+        self.btn_stop = self._btn(row, "■ 停止", self._on_stop)
+        self.btn_stop.pack(side="left", padx=(6, 0))
+        self.lbl_status = tk.Label(row, text="○ 未启动", bg=C["bg"], fg=C["muted"],
+                                   font=(FONT_UI, 9), anchor="e")
+        self.lbl_status.pack(side="right")
+
+        # ---- 接入信息卡片
+        card = tk.Frame(pad, bg=C["panel"], highlightthickness=1, highlightbackground=C["border"])
+        card.pack(fill="x", pady=(8, 4))
+        inner = tk.Frame(card, bg=C["panel"])
+        inner.pack(fill="x", padx=10, pady=8)
+        inner.columnconfigure(1, weight=1)
+
+        def ro_entry(var, mono=True):
+            e = tk.Entry(
+                inner, textvariable=var, state="readonly",
+                readonlybackground=C["input"], fg=C["fg"], relief="flat",
+                highlightthickness=1, highlightbackground=C["border"],
+                highlightcolor=C["accent"], font=((FONT_MONO, 9) if mono else (FONT_UI, 9)),
+            )
+            return e
+
+        def lbl(r, text):
+            tk.Label(inner, text=text, bg=C["panel"], fg=C["muted"],
+                     font=(FONT_UI, 9), anchor="w", width=8).grid(row=r, column=0, sticky="w", pady=3)
+
+        lbl(0, "Base URL")
+        self.var_url = tk.StringVar()
+        self.ent_url = ro_entry(self.var_url)
+        self.ent_url.grid(row=0, column=1, sticky="ew", pady=3, padx=(4, 6))
+        self._btn(inner, "复制", lambda: self._copy(self.var_url.get(), "已复制 Base URL")).grid(
+            row=0, column=2, sticky="e", pady=3)
+
+        lbl(1, "API Key")
+        self.var_key = tk.StringVar()
+        self.ent_key = ro_entry(self.var_key)
+        self.ent_key.grid(row=1, column=1, sticky="ew", pady=3, padx=(4, 6))
+        kbox = tk.Frame(inner, bg=C["panel"])
+        kbox.grid(row=1, column=2, sticky="e", pady=3)
+        self.btn_key_eye = self._btn(kbox, "👁 显示", self._toggle_key)
+        self.btn_key_eye.pack(side="left")
+        self._btn(kbox, "复制", lambda: self._copy(self._real_key(), "已复制 API Key")).pack(
+            side="left", padx=(4, 0))
+        self._btn(kbox, "换 Key", self._on_regen).pack(side="left", padx=(4, 0))
+
+        lbl(2, "Model")
+        self.var_model = tk.StringVar()
+        self.ent_model = ro_entry(self.var_model)
+        self.ent_model.grid(row=2, column=1, sticky="ew", pady=3, padx=(4, 6))
+        self._btn(inner, "复制", lambda: self._copy(self.var_model.get(), "已复制模型名")).grid(
+            row=2, column=2, sticky="e", pady=3)
+
+        # ---- 接入辅助按钮
+        row2 = tk.Frame(pad, bg=C["bg"])
+        row2.pack(fill="x", pady=(2, 2))
+        self._btn(row2, "📋 复制接入配置", self._copy_config).pack(side="left")
+        self._btn(row2, "🧪 复制 cURL 示例", self._copy_curl).pack(side="left", padx=(6, 0))
+        self.lbl_cfg = tk.Label(row2, text="", bg=C["bg"], fg=C["muted"], font=(FONT_UI, 8), anchor="e")
+        self.lbl_cfg.pack(side="right")
+
+        self.lbl_note = tk.Label(pad, text="", bg=C["bg"], fg=C["green"], font=(FONT_UI, 8), anchor="w")
+        self.lbl_note.pack(fill="x")
+
+        # ---- 简要日志
+        row3 = tk.Frame(pad, bg=C["bg"])
+        row3.pack(fill="x", pady=(6, 3))
+        tk.Label(row3, text="📜 llama.cpp 日志（简要）", bg=C["bg"], fg=C["fg"],
+                 font=(FONT_UI, 10, "bold")).pack(side="left")
+        self._btn(row3, "📄 完整日志", self.app._open_log).pack(side="right")
+        self._btn(row3, "复制", self._copy_log).pack(side="right", padx=(0, 6))
+        self._btn(row3, "清空", self._clear_log).pack(side="right", padx=(0, 6))
+
+        wrap = tk.Frame(pad, bg=C["input"])
+        wrap.pack(fill="both", expand=True)
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+        self.txt_log = tk.Text(
+            wrap, bg=C["input"], fg=C["fg"], relief="flat", highlightthickness=0,
+            font=(FONT_MONO, 9), wrap="word", state="disabled",
+            padx=8, pady=6, spacing1=2, spacing3=2, insertbackground=C["fg"],
+        )
+        self.txt_log.grid(row=0, column=0, sticky="nsew")
+        sb = ThinScrollbar(wrap, command=self.txt_log.yview,
+                           trough=C["input"], thumb="#3c4257", width=9)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.txt_log.configure(yscrollcommand=sb.set)
+        self.txt_log.tag_configure("ok", foreground=C["green"])
+        self.txt_log.tag_configure("warn", foreground=C["yellow"])
+        self.txt_log.tag_configure("err", foreground=C["red"])
+
+    # ---------- 动作
+    def _on_start(self):
+        self.app._on_start_clicked()
+
+    def _on_stop(self):
+        self.app._on_stop_clicked()
+
+    def _toggle_key(self):
+        self._show_key = not self._show_key
+        self._refresh_once()
+
+    def _on_regen(self):
+        newk = gen_api_key()
+        app = self.app
+        app.var_apikey.set(newk)
+        app.var_use_key.set(True)
+        try:
+            app._collect_settings()
+            save_settings(app.settings)
+        except Exception:
+            pass
+        if app._server_ready and not app._generating:
+            app._stop_server()
+            app._start_server()
+            self._note("✔ 已换新 API Key 并重启后端，立即生效")
+        else:
+            self._note("✔ 已换新 API Key，重启后端后生效", C["yellow"])
+        self._refresh_once()
+
+    def _copy_config(self):
+        key = self._real_key() if self.app.var_use_key.get() else ""
+        lines = [
+            f"Base URL: {self.var_url.get()}",
+            f"API Key: {key or '（未启用鉴权，随便填个非空值）'}",
+            f"Model: {self.var_model.get()}",
+        ]
+        self._copy("\n".join(lines), "已复制接入配置（Base URL / API Key / Model）")
+
+    def _copy_curl(self):
+        url = self.var_url.get()
+        key = self._real_key() if self.app.var_use_key.get() else ""
+        model = self.var_model.get()
+        body = json.dumps({"model": model, "messages": [{"role": "user", "content": "你好"}]},
+                          ensure_ascii=False)
+        cmd = f'curl.exe "{url}/chat/completions" -H "Content-Type: application/json"'
+        if key:
+            cmd += f' -H "Authorization: Bearer {key}"'
+        cmd += f" -d '{body}'"
+        self._copy(cmd, "已复制 cURL 示例（PowerShell / cmd 可直接运行）")
+
+    # ---------- 日志
+    def _append_log(self, text, tag=""):
+        try:
+            at_end = self.txt_log.yview()[1] >= 0.999
+            self.txt_log.configure(state="normal")
+            if tag:
+                self.txt_log.insert("end", text + "\n", tag)
+            else:
+                self.txt_log.insert("end", text + "\n")
+            try:
+                n = int(self.txt_log.index("end-1c").split(".")[0])
+                if n > 800:
+                    self.txt_log.delete("1.0", "200.0")
+            except Exception:
+                pass
+            self.txt_log.configure(state="disabled")
+            if at_end:
+                self.txt_log.see("end")
+        except Exception:
+            pass
+
+    def _clear_log(self):
+        try:
+            self.txt_log.configure(state="normal")
+            self.txt_log.delete("1.0", "end")
+            self.txt_log.configure(state="disabled")
+        except Exception:
+            pass
+        try:
+            self.app._brief_log.clear()
+            self.app._brief_total = 0
+            self._seen = 0
+        except Exception:
+            pass
+
+    def _copy_log(self):
+        try:
+            text = self.txt_log.get("1.0", "end-1c").strip()
+        except Exception:
+            text = ""
+        if text:
+            self._copy(text, "已复制简要日志")
+        else:
+            self._note("日志还是空的", C["yellow"])
+
+    # ---------- 刷新
+    def _refresh_once(self):
+        app = self.app
+        try:
+            ready, starting = app._server_ready, app._server_starting
+            if ready:
+                self.lbl_status.configure(text=f"● 已就绪 · 端口 {app.var_port.get().strip()}", fg=C["green"])
+            elif starting:
+                self.lbl_status.configure(text="◐ 正在启动…", fg=C["yellow"])
+            else:
+                self.lbl_status.configure(text="○ 未启动", fg=C["muted"])
+            busy = ready or starting
+            self.btn_start.configure(state="disabled" if busy else "normal",
+                                     bg=C["panel2"] if busy else C["accent"])
+            self.btn_stop.configure(state="normal" if busy else "disabled")
+
+            urls = app._api_urls()
+            self.var_url.set(urls[0] if urls else "")
+            model = app._selected_model_path()
+            self.var_model.set(model.stem if model else "")
+            self.lbl_cfg.configure(
+                text=f"{app.var_preset.get()} · KV {app.var_kv.get()} · 监听 {app.var_host.get()} · ctx {app.var_ctx.get().strip()}")
+
+            use = bool(app.var_use_key.get())
+            key = app.var_apikey.get().strip()
+            if not use:
+                self.var_key.set("（未启用鉴权）")
+            elif self._show_key:
+                self.var_key.set(key)
+            else:
+                self.var_key.set((key[:6] + "•" * 10 + key[-4:]) if len(key) > 12 else "•" * len(key))
+            self.btn_key_eye.configure(text="🙈 隐藏" if self._show_key else "👁 显示")
+
+            total = getattr(app, "_brief_total", 0)
+            new = total - self._seen
+            if new > 0:
+                items = list(app._brief_log)[-new:]
+                self._seen = total
+                for brief in items:
+                    if not brief:
+                        continue
+                    if brief.startswith("✅"):
+                        tag = "ok"
+                    elif brief.startswith("⚠"):
+                        tag = "warn"
+                    elif brief.startswith("✖"):
+                        tag = "err"
+                    else:
+                        tag = ""
+                    self._append_log(brief, tag)
+        except Exception:
+            pass
+
+    def _refresh(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        self._refresh_once()
+        try:
+            self._job = self.after(350, self._refresh)
+        except Exception:
+            pass
+
+    def _close(self):
+        try:
+            if self._job:
+                self.after_cancel(self._job)
+        except Exception:
+            pass
+        try:
+            if self._note_job:
+                self.after_cancel(self._note_job)
+        except Exception:
+            pass
+        try:
+            self.app._server_panel = None
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
 class LocalChatApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -489,7 +921,11 @@ class LocalChatApp:
         self._server_ready = False
         self._server_starting = False
         self._server_lines = deque(maxlen=300)
+        self._brief_log = deque(maxlen=400)   # 服务面板用的“简要日志”历史
+        self._brief_total = 0
         self._running_model_path = None
+        self._running_api_key = ""   # 当前运行中的后端实际生效的 Key（没开鉴权时为空）
+        self._server_panel = None
 
         # 生成状态
         self._generating = False
@@ -783,6 +1219,8 @@ class LocalChatApp:
         self.btn_start.pack(side="left")
         self.btn_stop = self._mk_btn(row, "■ 停止", self._on_stop_clicked)
         self.btn_stop.pack(side="left", padx=6)
+        self.btn_panel = self._mk_btn(row, "🌐 服务面板", self._open_server_panel)
+        self.btn_panel.pack(side="left")
         self.lbl_status = tk.Label(
             pad, text="○ 未启动", bg=C["panel"], fg=C["muted"],
             font=(FONT_UI, 9), anchor="w"
@@ -905,6 +1343,7 @@ class LocalChatApp:
         self.var_vision = tk.BooleanVar()
         self.var_show_think = tk.BooleanVar()
         self.var_stop_on_exit = tk.BooleanVar()
+        self.var_use_key = tk.BooleanVar()
 
         def chk(parent, text, var):
             return tk.Checkbutton(
@@ -917,7 +1356,9 @@ class LocalChatApp:
         chk(pad, "思考模式（慢，部分模型支持开关）", self.var_think).pack(fill="x", pady=(2, 0))
         self.chk_vision = chk(pad, "启用视觉投影器（模型目录有 mmproj 时）", self.var_vision)
         self.chk_vision.pack(fill="x")
-        chk(pad, "显示思考过程", self.var_show_think).pack(fill="x", pady=(0, 4))
+        chk(pad, "显示思考过程", self.var_show_think).pack(fill="x")
+        self.chk_auth = chk(pad, "要求 API Key 鉴权（推荐；关闭 = 局域网任何人可直连）", self.var_use_key)
+        self.chk_auth.pack(fill="x", pady=(0, 4))
 
         # ---- 系统提示
         self._section_title(pad, "系统提示词（对所有会话生效）")
@@ -1106,6 +1547,7 @@ class LocalChatApp:
         pn = str(s.get("preset", "均衡") or "均衡")
         self.var_preset.set(pn if pn in PERF_PRESETS else "均衡")
         self.var_apikey.set(str(s.get("api_key", "") or ""))
+        self.var_use_key.set(bool(s.get("use_api_key", True)))
         self._update_preset_hint()
         if s.get("system_prompt"):
             self.txt_sys.insert("1.0", s["system_prompt"])
@@ -1131,6 +1573,7 @@ class LocalChatApp:
         s["kv_cache"] = self.var_kv.get().strip() or "q8_0"
         s["preset"] = self.var_preset.get().strip() or "均衡"
         s["api_key"] = self.var_apikey.get().strip()
+        s["use_api_key"] = bool(self.var_use_key.get())
         try:
             s["system_prompt"] = self.txt_sys.get("1.0", "end-1c")
         except Exception:
@@ -1260,6 +1703,13 @@ class LocalChatApp:
         host = self.var_host.get().strip() or "0.0.0.0"
         kv = self.var_kv.get().strip() or "q8_0"
         api_key = self.var_apikey.get().strip()
+        use_key = bool(self.var_use_key.get())
+        if use_key and not api_key:
+            api_key = gen_api_key()
+            try:
+                self.var_apikey.set(api_key)
+            except Exception:
+                pass
         pp = PERF_PRESETS.get(self.var_preset.get().strip()) or PERF_PRESETS["均衡"]
 
         alias = model.stem
@@ -1276,7 +1726,7 @@ class LocalChatApp:
             cmd += ["--cache-reuse", str(pp["cache_reuse"])]
         if kv == "q8_0":
             cmd += ["-ctk", "q8_0", "-ctv", "q8_0"]
-        if api_key:
+        if use_key and api_key:
             cmd += ["--api-key", api_key]
         if threads > 0:
             cmd += ["-t", str(threads)]
@@ -1300,6 +1750,8 @@ class LocalChatApp:
             return False
 
         self._server_lines.clear()
+        self._brief_log.append("──────── 启动后端 ────────")
+        self._brief_total += 1
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -1321,6 +1773,7 @@ class LocalChatApp:
         self._server_starting = True
         self._server_ready = False
         self._running_model_path = str(model)
+        self._running_api_key = api_key if (use_key and api_key) else ""
         self._set_status("◐ 正在启动后端…", C["yellow"])
         self._update_controls()
 
@@ -1332,6 +1785,13 @@ class LocalChatApp:
         try:
             for line in iter(proc.stdout.readline, ""):
                 self._server_lines.append(line.rstrip("\n"))
+                try:
+                    b = brief_log_line(line)
+                    if b:
+                        self._brief_log.append(b)
+                        self._brief_total += 1
+                except Exception:
+                    pass
                 try:
                     log_f.write(line)
                     log_f.flush()
@@ -1375,6 +1835,7 @@ class LocalChatApp:
         self._server_ready = False
         self._server_starting = False
         self._running_model_path = None
+        self._running_api_key = ""
         if proc is not None:
             try:
                 proc.terminate()
@@ -1972,13 +2433,14 @@ class LocalChatApp:
         self._set_speed("生成中…")
 
         port = int(self.var_port.get().strip())
+        token = self._running_api_key or ""
         threading.Thread(
             target=self._stream_worker,
-            args=(api_messages, params, port),
+            args=(api_messages, params, port, token),
             daemon=True,
         ).start()
 
-    def _stream_worker(self, messages, params, port):
+    def _stream_worker(self, messages, params, port, token=""):
         q = self._ui_queue
         conn = None
         try:
@@ -1995,9 +2457,11 @@ class LocalChatApp:
                 "chat_template_kwargs": {"enable_thinking": bool(params["thinking"])},
             }
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            hdrs = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+            if token:
+                hdrs["Authorization"] = f"Bearer {token}"
             conn.request(
-                "POST", "/v1/chat/completions", body=payload,
-                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                "POST", "/v1/chat/completions", body=payload, headers=hdrs,
             )
             resp = conn.getresponse()
             if resp.status != 200:
@@ -2247,6 +2711,21 @@ class LocalChatApp:
         except Exception:
             pass
 
+    def _open_server_panel(self):
+        try:
+            p = self._server_panel
+            if p is not None and p.winfo_exists():
+                p.deiconify()
+                p.lift()
+                p.focus_set()
+                return
+        except Exception:
+            pass
+        try:
+            self._server_panel = ServerPanel(self)
+        except Exception as e:
+            messagebox.showerror("服务面板", f"打开服务面板失败：{e}")
+
     def _open_log(self):
         try:
             if LOG_PATH.exists():
@@ -2327,6 +2806,7 @@ class LocalChatApp:
             w.configure(state=st)
         self.cb_host.configure(state=st)
         self.ent_apikey.configure(state=st)
+        self.chk_auth.configure(state=st)
         self.cb_preset.configure(state="disabled" if busy else "readonly")
         self.cb_kv.configure(state="disabled" if busy else "readonly")
         self.chk_vision.configure(state=st)
