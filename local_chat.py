@@ -30,7 +30,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "LocalChat"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # ------------------------------------------------------------------ 路径
 # 源码运行：所有数据放脚本旁边
@@ -104,6 +104,7 @@ DEFAULTS = {
     "host": "0.0.0.0",
     "kv_cache": "q8_0",
     "preset": "均衡",
+    "api_key": "",
 }
 
 CTX_CHOICES = ["2048", "4096", "8192", "16384", "32768"]
@@ -876,6 +877,14 @@ class LocalChatApp:
         )
         self.cb_kv.grid(row=4, column=3, sticky="ew", padx=(0, 8), pady=1)
 
+        tk.Label(
+            grid, text="API Key", bg=C["panel"], fg=C["muted"],
+            font=(FONT_UI, 9), anchor="w"
+        ).grid(row=5, column=0, sticky="w", padx=(0, 4), pady=1)
+        self.var_apikey = tk.StringVar()
+        self.ent_apikey = self._mk_entry(grid, self.var_apikey, width=8)
+        self.ent_apikey.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(0, 8), pady=1)
+
         self.lbl_preset_hint = tk.Label(
             pad, text="", bg=C["panel"], fg=C["muted"],
             font=(FONT_UI, 8), anchor="w", justify="left", wraplength=_s(316)
@@ -883,6 +892,11 @@ class LocalChatApp:
         self.lbl_preset_hint.pack(fill="x", pady=(2, 0))
         tk.Label(
             pad, text="监听 0.0.0.0 = 局域网可通过 10.x 地址访问 · 127.0.0.1 = 仅本机",
+            bg=C["panel"], fg=C["muted"], font=(FONT_UI, 8), anchor="w",
+            justify="left", wraplength=_s(316)
+        ).pack(fill="x")
+        tk.Label(
+            pad, text="API Key 留空 = 不校验（客户端里随便填个非空值即可）；填写后请求需带 Authorization: Bearer <key>",
             bg=C["panel"], fg=C["muted"], font=(FONT_UI, 8), anchor="w",
             justify="left", wraplength=_s(316)
         ).pack(fill="x")
@@ -1091,6 +1105,7 @@ class LocalChatApp:
         self.var_kv.set(kv if kv in KV_CHOICES else "q8_0")
         pn = str(s.get("preset", "均衡") or "均衡")
         self.var_preset.set(pn if pn in PERF_PRESETS else "均衡")
+        self.var_apikey.set(str(s.get("api_key", "") or ""))
         self._update_preset_hint()
         if s.get("system_prompt"):
             self.txt_sys.insert("1.0", s["system_prompt"])
@@ -1115,6 +1130,7 @@ class LocalChatApp:
         s["host"] = self.var_host.get().strip() or "0.0.0.0"
         s["kv_cache"] = self.var_kv.get().strip() or "q8_0"
         s["preset"] = self.var_preset.get().strip() or "均衡"
+        s["api_key"] = self.var_apikey.get().strip()
         try:
             s["system_prompt"] = self.txt_sys.get("1.0", "end-1c")
         except Exception:
@@ -1243,6 +1259,7 @@ class LocalChatApp:
 
         host = self.var_host.get().strip() or "0.0.0.0"
         kv = self.var_kv.get().strip() or "q8_0"
+        api_key = self.var_apikey.get().strip()
         pp = PERF_PRESETS.get(self.var_preset.get().strip()) or PERF_PRESETS["均衡"]
 
         alias = model.stem
@@ -1259,6 +1276,8 @@ class LocalChatApp:
             cmd += ["--cache-reuse", str(pp["cache_reuse"])]
         if kv == "q8_0":
             cmd += ["-ctk", "q8_0", "-ctv", "q8_0"]
+        if api_key:
+            cmd += ["--api-key", api_key]
         if threads > 0:
             cmd += ["-t", str(threads)]
         if self.var_vision.get():
@@ -1272,6 +1291,8 @@ class LocalChatApp:
         try:
             log_f = open(LOG_PATH, "w", encoding="utf-8", errors="replace")
             cmd_text = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+            if api_key:
+                cmd_text = cmd_text.replace(api_key, "***")   # 日志里不落明文 Key
             log_f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] CMD: {cmd_text}\n")
             log_f.flush()
         except Exception as e:
@@ -2305,6 +2326,7 @@ class LocalChatApp:
         for w in (self.ent_port, self.ent_ngl, self.ent_threads):
             w.configure(state=st)
         self.cb_host.configure(state=st)
+        self.ent_apikey.configure(state=st)
         self.cb_preset.configure(state="disabled" if busy else "readonly")
         self.cb_kv.configure(state="disabled" if busy else "readonly")
         self.chk_vision.configure(state=st)

@@ -13,7 +13,7 @@
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
   <img alt="python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="deps" src="https://img.shields.io/badge/dependencies-none-brightgreen">
-  <img alt="version" src="https://img.shields.io/badge/version-v1.1.0-5b8cff">
+  <img alt="version" src="https://img.shields.io/badge/version-v1.2.0-5b8cff">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-yellow">
 </p>
 
@@ -83,6 +83,7 @@
 - 界面显示局域网 API 地址（如 `http://10.129.34.78:8080/v1`），不是 127.0.0.1
 - 监听地址可改：`0.0.0.0`（所有网卡）/ `127.0.0.1`（仅本机）/ 任意本机 IP（下拉也能手填，逗号分隔多个）
 - 本地 OpenAI 兼容 API：界面一键复制，第三方工具直接连
+- 可选 **API Key**：侧栏留空 = 不校验（客户端里随便填个非空值就能用）；填了就真的锁上，请求必须带 `Authorization: Bearer <key>`
 - 图片对话：选一张图片发过去（需要 mmproj 视觉投影）
 
 ---
@@ -226,6 +227,7 @@ chats/session_*.json   每个会话一个文件
 | 性能预设 / 参数 | `PERF_PRESETS` 字典 | 加一项就是新预设（UI 下拉自动出现），含 batch/ubatch/线程/优先级/poll/reuse |
 | 可选 KV 精度 | `KV_CHOICES` | `q8_0` / `f16`；`q8_0` 会追加 `-ctk q8_0 -ctv q8_0` |
 | 局域网 IP 显示 | `get_lan_ips()` `api_base_urls()` | `0.0.0.0` 会被翻译成首选局域网 IP（默认路由出口 → `10.*` → `192.168.*`）|
+| API Key 鉴权 | 「API Key」输入框 + `_start_server` | 留空 = 不传 `--api-key`（不校验）；填写则追加 `--api-key <key>`，`server.log` 里会打码成 `***` |
 | 找后端 exe | `find_llama_server()` | 想支持别的后端目录改这里 |
 | 扫模型 | `scan_models()` | 默认只扫 `.gguf` |
 | 流式解析 / 请求体 | `_stream_worker()` `_read_request_params()` | SSE 解析、`enable_thinking` 等都在这里 |
@@ -252,6 +254,7 @@ chats/session_*.json   每个会话一个文件
 - 思考模式：请求体里带 `chat_template_kwargs: {"enable_thinking": true}`
 - 监听 `0.0.0.0` 后，界面用 `api_base_urls()` 把通配地址翻成首选局域网 IP（10.* 优先）再显示/复制；`127.0.0.1` 仍然可用
 - 性能相关启动参数：`-ngl 99 -fa on -b -ub -ctk/-ctv q8_0 --cache-reuse 256 --prio --poll -t`
+- 可选鉴权：填写「API Key」才追加 `--api-key <key>`；`server.log` 的 CMD 行会把 key 打码成 `***`
 - 窗口做了 DPI 感知（`enable_dpi_awareness()`），150% 缩放下不糊
 - onefile 打包后：数据写在 exe 旁边（`APP_DIR`），内置模板/图标在 `_MEIPASS`（`BUNDLE_DIR`）；用户若在 exe 旁放同名 `templates/` 会优先用用户的
 
@@ -276,6 +279,11 @@ A：点「模型目录」把模型所在的文件夹加进去，再点「刷新�
 
 **Q：别的设备（手机 / 另一台电脑）连不上 `http://10.129.34.78:8080/v1`？**
 A：按顺序查：① 界面「监听地址」是不是 `0.0.0.0` 或这个 10.x IP；② 两台设备是不是同一个 Wi-Fi（你的 WLAN 是 `10.129.34.78`，换了网 IP 会变，看界面绿字）；③ Windows 防火墙有没有放行 llama-server.exe（见上面「防火墙」一节，网络类别是「公用」也要放行）；④ 路由器/AP 有没有开「AP 隔离 / 客户端隔离」，开了的话同 Wi-Fi 设备之间不能互访。
+
+**Q：客户端一定要填 API Key，但我没有 key，怎么办？**
+A：分两种情况：
+- **只是客户端不让留空**：LocalChat 的「API Key」留空时后端根本不校验，客户端里随便填个非空字符串就行（如 `sk-local`、`localchat`、`1234`）；curl 里甚至不用带 `Authorization` 头。
+- **想真正加一把锁**（监听 `0.0.0.0` 时推荐）：在侧栏「API Key」填一个你自定的值（如 `sk-home-2026`），**停止并重启后端**。之后所有请求必须带 `Authorization: Bearer sk-home-2026`，否则返回 401；这个 key 只存在你本机 `settings.json` 里，`server.log` 中会打码成 `***`。
 
 **Q：怎么知道 llama.cpp 真的吃满了？**
 A：看 `server.log` 第一行 CMD，确认有 `-fa on -b 4096 -ub 512 --prio 2 --poll 100 --cache-reuse 256 -ctk q8_0 -ctv q8_0 -t 8`；生成速度看顶栏 `tok/s`。再往上就得换更小的量化（Q3 / IQ4_XS）或更小的模型了。
