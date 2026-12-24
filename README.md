@@ -13,7 +13,7 @@
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white">
   <img alt="python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="deps" src="https://img.shields.io/badge/dependencies-none-brightgreen">
-  <img alt="version" src="https://img.shields.io/badge/version-v1.0.0-5b8cff">
+  <img alt="version" src="https://img.shields.io/badge/version-v1.1.0-5b8cff">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-yellow">
 </p>
 
@@ -71,9 +71,19 @@
 - 可调：上下文长度、端口、GPU 层数、线程、温度、max_tokens、系统提示词
 - 日志按钮直接打开 `server.log`
 
-**多模态与 API**
+**性能（把 llama.cpp 榨干）**
+- 三档性能预设：`极速` / `均衡` / `质量`，一键切换（对照表见下）
+- Flash Attention 强制开启（`-fa on`）
+- KV 缓存精度可选：`q8_0`（默认，省一半缓存）/ `f16`
+- 多轮对话加速：`--cache-reuse 256` 复用历史前缀
+- 进程高优先级 + GPU 轮询（`--prio` / `--poll`）+ 更大的逻辑批（`-b`）
+
+**局域网 & API**
+- 默认监听 `0.0.0.0`：手机 / 别的电脑 / 其它工具可以直接连你这台机器
+- 界面显示局域网 API 地址（如 `http://10.129.34.78:8080/v1`），不是 127.0.0.1
+- 监听地址可改：`0.0.0.0`（所有网卡）/ `127.0.0.1`（仅本机）/ 任意本机 IP（下拉也能手填，逗号分隔多个）
+- 本地 OpenAI 兼容 API：界面一键复制，第三方工具直接连
 - 图片对话：选一张图片发过去（需要 mmproj 视觉投影）
-- 本地 OpenAI 兼容 API：界面直接显示地址，可一键复制，第三方工具直接连
 
 ---
 
@@ -124,6 +134,54 @@
 
 - **Enter** 发送，**Shift+Enter** 换行
 - 聊天区选中文字按 **Ctrl+C** 或右键 → 复制
+- 侧栏「加载参数」里多了三项：**监听地址**、**性能预设**、**KV 缓存**
+
+---
+
+## 性能预设怎么选？
+
+| 预设 | batch / ubatch | 线程 | 进程优先级 | poll | cache-reuse | 适合 |
+|---|---|---|---|---|---|---|
+| **极速** | 4096 / 512 | 8 | 2（高） | 100 | 256 | 单人对聊，要最快 tok/s |
+| **均衡** | 2048 / 512 | 8 | 1（中） | 50 | 256 | 一边聊一边干别的 |
+| **质量** | 2048 / 512 | 6 | 0（普通） | 50 | 0 | 不抢 CPU、不开 KV 复用，保守稳定 |
+
+三个预设都默认开启 `-fa on`（Flash Attention）与 `-ngl 99`（全部层进 GPU）。
+**KV 缓存**精度独立于预设：`q8_0` 省一半显存（默认），`f16` 最高精度。
+切预设只改「线程」输入框，其余参数在**下次启动后端**时生效；完整命令见 `server.log` 第一行 `CMD:`。
+
+**实测**（Intel Core Ultra 7 256V · Arc 140V 8GB 共享 · Huihui-Qwen3.5-4B Q4_K_S · ctx 8192 · 含 mmproj）：
+
+| 配置 | prompt 处理 | 生成速度 |
+|---|---|---|
+| v1.0.0 默认（f16 KV，无预设） | 182 tok/s | 21.2 tok/s |
+| 均衡（q8_0 KV） | 178 tok/s | 24.2 tok/s |
+| **极速（q8_0 KV）** | **219 tok/s** | **26.0 tok/s** |
+
+> 长提示（约 1900 token）时 ubatch 512 反而比 1024 / 2048 快（623 vs 541 / 432 tok/s），所以极速档的 ubatch 固定 512。
+> 不用发图时，把「启用视觉投影器」取消勾选可省下 641 MB 显存给 KV / 上下文。
+
+---
+
+## 局域网访问（用 10.x 地址，不用 127.0.0.1）
+
+后端默认带 `--host 0.0.0.0`，即**监听所有网卡**，同一 Wi-Fi 下的设备用你 WLAN 的 `10.x.x.x` 就能连：
+
+- 界面绿色那行就是局域网地址（如 `API: http://10.129.34.78:8080/v1`），点「复制」即可
+- 其它设备（手机 / 平板 / 另一台电脑）把 `127.0.0.1` 换成这个地址：
+  - `GET http://10.129.34.78:8080/v1/models` 返回 JSON 即说明通了
+  - 支持 OpenAI 兼容接口的 App：Base URL 填 `http://10.129.34.78:8080/v1`（模型名随便填）
+- 不想被局域网访问：把「监听地址」改成 `127.0.0.1`
+- 想只绑某块网卡：填 `10.129.34.78`（逗号分隔多个也行，下拉框也能直接手填）
+
+**防火墙**：首次启动后端若弹「是否允许 llama-server.exe 访问网络」，勾选**专用和公用网络**并允许。或者用管理员 PowerShell 执行一次（本机已经加过这条）：
+
+```powershell
+New-NetFirewallRule -DisplayName "LocalChat llama-server (LAN)" -Direction Inbound -Action Allow -Protocol TCP `
+  -Program "$env:USERPROFILE\.lmstudio\extensions\backends\llama.cpp-win-x86_64-vulkan-avx2-2.90.0\llama-server.exe" -Profile Any
+```
+
+> 安全提醒：监听 `0.0.0.0` 时，同一 Wi-Fi 下任何人都能用你的模型和 API。公共 Wi-Fi 请把监听地址改回 `127.0.0.1`。
 
 ---
 
@@ -164,7 +222,10 @@ chats/session_*.json   每个会话一个文件
 | 配色 | `C = { ... }` 字典 | 全部颜色集中在这里（`bg`/`panel`/`accent`…） |
 | 默认参数 | `DEFAULTS = { ... }` | 新装用户的默认值；已有 `settings.json` 以文件为准 |
 | 上下文预设 | `CTX_CHOICES` | 下拉里的可选值 |
-| 启动参数拼装 | `LocalChatApp._start_server` | 想加 `--flash-attn` 等 llama-server 参数改这里 |
+| 启动参数拼装 | `LocalChatApp._start_server` | 监听地址、GPU 层、KV 精度、性能预设参数都在这拼 |
+| 性能预设 / 参数 | `PERF_PRESETS` 字典 | 加一项就是新预设（UI 下拉自动出现），含 batch/ubatch/线程/优先级/poll/reuse |
+| 可选 KV 精度 | `KV_CHOICES` | `q8_0` / `f16`；`q8_0` 会追加 `-ctk q8_0 -ctv q8_0` |
+| 局域网 IP 显示 | `get_lan_ips()` `api_base_urls()` | `0.0.0.0` 会被翻译成首选局域网 IP（默认路由出口 → `10.*` → `192.168.*`）|
 | 找后端 exe | `find_llama_server()` | 想支持别的后端目录改这里 |
 | 扫模型 | `scan_models()` | 默认只扫 `.gguf` |
 | 流式解析 / 请求体 | `_stream_worker()` `_read_request_params()` | SSE 解析、`enable_thinking` 等都在这里 |
@@ -189,6 +250,8 @@ chats/session_*.json   每个会话一个文件
 - 只依赖 Python 标准库：`tkinter`（界面）+ `http.client`（流式请求）+ `subprocess`（管后端）
 - 后端使用 llama.cpp 的 OpenAI 兼容接口：`POST http://127.0.0.1:<port>/v1/chat/completions`
 - 思考模式：请求体里带 `chat_template_kwargs: {"enable_thinking": true}`
+- 监听 `0.0.0.0` 后，界面用 `api_base_urls()` 把通配地址翻成首选局域网 IP（10.* 优先）再显示/复制；`127.0.0.1` 仍然可用
+- 性能相关启动参数：`-ngl 99 -fa on -b -ub -ctk/-ctv q8_0 --cache-reuse 256 --prio --poll -t`
 - 窗口做了 DPI 感知（`enable_dpi_awareness()`），150% 缩放下不糊
 - onefile 打包后：数据写在 exe 旁边（`APP_DIR`），内置模板/图标在 `_MEIPASS`（`BUNDLE_DIR`）；用户若在 exe 旁放同名 `templates/` 会优先用用户的
 
@@ -210,6 +273,12 @@ A：后端启动后「API」那行会显示地址（如 `http://127.0.0.1:8080/v
 
 **Q：模型列表里没有我的模型？**
 A：点「模型目录」把模型所在的文件夹加进去，再点「刷新」。
+
+**Q：别的设备（手机 / 另一台电脑）连不上 `http://10.129.34.78:8080/v1`？**
+A：按顺序查：① 界面「监听地址」是不是 `0.0.0.0` 或这个 10.x IP；② 两台设备是不是同一个 Wi-Fi（你的 WLAN 是 `10.129.34.78`，换了网 IP 会变，看界面绿字）；③ Windows 防火墙有没有放行 llama-server.exe（见上面「防火墙」一节，网络类别是「公用」也要放行）；④ 路由器/AP 有没有开「AP 隔离 / 客户端隔离」，开了的话同 Wi-Fi 设备之间不能互访。
+
+**Q：怎么知道 llama.cpp 真的吃满了？**
+A：看 `server.log` 第一行 CMD，确认有 `-fa on -b 4096 -ub 512 --prio 2 --poll 100 --cache-reuse 256 -ctk q8_0 -ctv q8_0 -t 8`；生成速度看顶栏 `tok/s`。再往上就得换更小的量化（Q3 / IQ4_XS）或更小的模型了。
 
 ---
 

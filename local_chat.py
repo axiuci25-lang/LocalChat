@@ -30,7 +30,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "LocalChat"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ------------------------------------------------------------------ 路径
 # 源码运行：所有数据放脚本旁边
@@ -101,9 +101,73 @@ DEFAULTS = {
     "model_dirs": [str(DEFAULT_MODEL_DIR)],
     "stop_server_on_exit": True,
     "window": "",
+    "host": "0.0.0.0",
+    "kv_cache": "q8_0",
+    "preset": "均衡",
 }
 
 CTX_CHOICES = ["2048", "4096", "8192", "16384", "32768"]
+
+# 监听地址预设（下拉可编辑，可手填任意 IP / 逗号分隔多个）
+HOST_CHOICES = ["0.0.0.0", "127.0.0.1"]
+
+# KV 缓存精度：q8_0 省一半缓存（质量几乎无损），f16 最高质量
+KV_CHOICES = ["q8_0", "f16"]
+
+# 性能预设：切预设会同时改写「线程」输入框，其余参数重启后端后生效
+PERF_PRESETS = {
+    "极速": {"batch": 4096, "ubatch": 512, "threads": 8, "prio": 2, "poll": 100, "cache_reuse": 256},
+    "均衡": {"batch": 2048, "ubatch": 512, "threads": 8, "prio": 1, "poll": 50, "cache_reuse": 256},
+    "质量": {"batch": 2048, "ubatch": 512, "threads": 6, "prio": 0, "poll": 50, "cache_reuse": 0},
+}
+
+
+def get_lan_ips():
+    """返回本机局域网 IPv4 地址列表（优先默认路由出口，其次 10.*，再其次 192.168.*）。"""
+    ips = []
+
+    def _add(ip):
+        if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+            ips.append(ip)
+
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))   # 不会真的发包，只用来取默认路由出口 IP
+            _add(s.getsockname()[0])
+        finally:
+            s.close()
+    except Exception:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            _add(ip)
+    except Exception:
+        pass
+
+    def _rank(ip):
+        if ip.startswith("10."):
+            return 0
+        if ip.startswith("192.168."):
+            return 1
+        return 2
+
+    ips.sort(key=_rank)
+    return ips
+
+
+def api_base_urls(host, port):
+    """根据监听地址返回客户端应使用的 OpenAI 兼容 API 地址列表（首个为主地址）。"""
+    hs = [h.strip() for h in str(host or "").split(",") if h.strip()]
+    if not hs or "0.0.0.0" in hs or "::" in hs:
+        cands = list(get_lan_ips()) + ["127.0.0.1"]
+    else:
+        cands = [("127.0.0.1" if h == "localhost" else h) for h in hs]
+    seen = []
+    for h in cands:
+        if h not in seen:
+            seen.append(h)
+    return [f"http://{h}:{port}/v1" for h in seen]
 
 # ------------------------------------------------------------------ 工具函数
 
@@ -778,6 +842,51 @@ class LocalChatApp:
         self.var_maxtok = tk.StringVar()
         self.ent_maxtok = field(2, 2, "最大回复", self.var_maxtok)
 
+        # 监听地址 + 性能预设 + KV 缓存精度
+        self.var_host = tk.StringVar()
+        tk.Label(
+            grid, text="监听地址", bg=C["panel"], fg=C["muted"],
+            font=(FONT_UI, 9), anchor="w"
+        ).grid(row=3, column=0, sticky="w", padx=(0, 4), pady=1)
+        self.cb_host = ttk.Combobox(
+            grid, textvariable=self.var_host, values=HOST_CHOICES,
+            style="Dark.TCombobox", state="normal", font=(FONT_UI, 9)
+        )
+        self.cb_host.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(0, 8), pady=1)
+
+        self.var_preset = tk.StringVar()
+        self.var_kv = tk.StringVar()
+        tk.Label(
+            grid, text="性能预设", bg=C["panel"], fg=C["muted"],
+            font=(FONT_UI, 9), anchor="w"
+        ).grid(row=4, column=0, sticky="w", padx=(0, 4), pady=1)
+        self.cb_preset = ttk.Combobox(
+            grid, textvariable=self.var_preset, values=list(PERF_PRESETS.keys()),
+            style="Dark.TCombobox", state="readonly", font=(FONT_UI, 9), width=8
+        )
+        self.cb_preset.grid(row=4, column=1, sticky="ew", padx=(0, 8), pady=1)
+        self.cb_preset.bind("<<ComboboxSelected>>", self._on_preset_changed)
+        tk.Label(
+            grid, text="KV 缓存", bg=C["panel"], fg=C["muted"],
+            font=(FONT_UI, 9), anchor="w"
+        ).grid(row=4, column=2, sticky="w", padx=(0, 4), pady=1)
+        self.cb_kv = ttk.Combobox(
+            grid, textvariable=self.var_kv, values=KV_CHOICES,
+            style="Dark.TCombobox", state="readonly", font=(FONT_UI, 9), width=8
+        )
+        self.cb_kv.grid(row=4, column=3, sticky="ew", padx=(0, 8), pady=1)
+
+        self.lbl_preset_hint = tk.Label(
+            pad, text="", bg=C["panel"], fg=C["muted"],
+            font=(FONT_UI, 8), anchor="w", justify="left", wraplength=_s(316)
+        )
+        self.lbl_preset_hint.pack(fill="x", pady=(2, 0))
+        tk.Label(
+            pad, text="监听 0.0.0.0 = 局域网可通过 10.x 地址访问 · 127.0.0.1 = 仅本机",
+            bg=C["panel"], fg=C["muted"], font=(FONT_UI, 8), anchor="w",
+            justify="left", wraplength=_s(316)
+        ).pack(fill="x")
+
         self.var_think = tk.BooleanVar()
         self.var_vision = tk.BooleanVar()
         self.var_show_think = tk.BooleanVar()
@@ -948,6 +1057,23 @@ class LocalChatApp:
 
     # -------------------------------------------------------------- 设置读写
 
+    def _on_preset_changed(self, _e=None):
+        p = PERF_PRESETS.get(self.var_preset.get())
+        if p:
+            self.var_threads.set(str(p["threads"]))
+        self._update_preset_hint()
+
+    def _update_preset_hint(self):
+        p = PERF_PRESETS.get(self.var_preset.get())
+        if not p:
+            return
+        txt = (f"batch {p['batch']} / ubatch {p['ubatch']} · 线程 {p['threads']} · "
+               f"优先级 {p['prio']} · poll {p['poll']} · reuse {p['cache_reuse']}")
+        try:
+            self.lbl_preset_hint.configure(text=txt)
+        except Exception:
+            pass
+
     def _apply_settings_to_ui(self):
         s = self.settings
         self.var_ctx.set(str(s.get("context", "8192")))
@@ -960,6 +1086,12 @@ class LocalChatApp:
         self.var_vision.set(bool(s.get("vision", True)))
         self.var_show_think.set(bool(s.get("show_reasoning", True)))
         self.var_stop_on_exit.set(bool(s.get("stop_server_on_exit", True)))
+        self.var_host.set(str(s.get("host", "0.0.0.0") or "0.0.0.0"))
+        kv = str(s.get("kv_cache", "q8_0") or "q8_0")
+        self.var_kv.set(kv if kv in KV_CHOICES else "q8_0")
+        pn = str(s.get("preset", "均衡") or "均衡")
+        self.var_preset.set(pn if pn in PERF_PRESETS else "均衡")
+        self._update_preset_hint()
         if s.get("system_prompt"):
             self.txt_sys.insert("1.0", s["system_prompt"])
         self.var_exe.set(s.get("server_exe", ""))
@@ -980,6 +1112,9 @@ class LocalChatApp:
         s["show_reasoning"] = bool(self.var_show_think.get())
         s["server_exe"] = self.var_exe.get().strip()
         s["stop_server_on_exit"] = bool(self.var_stop_on_exit.get())
+        s["host"] = self.var_host.get().strip() or "0.0.0.0"
+        s["kv_cache"] = self.var_kv.get().strip() or "q8_0"
+        s["preset"] = self.var_preset.get().strip() or "均衡"
         try:
             s["system_prompt"] = self.txt_sys.get("1.0", "end-1c")
         except Exception:
@@ -1106,14 +1241,24 @@ class LocalChatApp:
             )
             return False
 
+        host = self.var_host.get().strip() or "0.0.0.0"
+        kv = self.var_kv.get().strip() or "q8_0"
+        pp = PERF_PRESETS.get(self.var_preset.get().strip()) or PERF_PRESETS["均衡"]
+
         alias = model.stem
         cmd = [
             str(exe), "-m", str(model),
-            "--host", "127.0.0.1", "--port", str(port),
+            "--host", host, "--port", str(port),
             "-c", str(ctx), "-ngl", str(ngl), "-fa", "on",
+            "-b", str(pp["batch"]), "-ub", str(pp["ubatch"]),
             "--parallel", "1", "--jinja", "--no-webui",
             "--alias", alias,
+            "--prio", str(pp["prio"]), "--poll", str(pp["poll"]),
         ]
+        if pp["cache_reuse"] > 0:
+            cmd += ["--cache-reuse", str(pp["cache_reuse"])]
+        if kv == "q8_0":
+            cmd += ["-ctk", "q8_0", "-ctv", "q8_0"]
         if threads > 0:
             cmd += ["-t", str(threads)]
         if self.var_vision.get():
@@ -2124,10 +2269,15 @@ class LocalChatApp:
         except Exception:
             pass
 
+    def _api_urls(self):
+        port = self.var_port.get().strip() or "8080"
+        host = self.var_host.get().strip() or "0.0.0.0"
+        return api_base_urls(host, port)
+
     def _update_api_label(self):
         try:
             if self._server_ready:
-                url = f"http://127.0.0.1:{self.var_port.get().strip()}/v1"
+                url = self._api_urls()[0]
                 self.lbl_api.configure(text=f"API: {url}", fg=C["green"])
                 self.btn_copy_api.configure(state="normal")
             else:
@@ -2139,8 +2289,7 @@ class LocalChatApp:
     def _copy_api_url(self):
         if not self._server_ready:
             return
-        url = f"http://127.0.0.1:{self.var_port.get().strip()}/v1"
-        self._copy_to_clipboard(url, "已复制 API 地址")
+        self._copy_to_clipboard(self._api_urls()[0], "已复制 API 地址")
 
     def _update_controls(self):
         busy = self._server_starting or self._server_ready
@@ -2155,6 +2304,9 @@ class LocalChatApp:
         self.cb_ctx.configure(state=st)
         for w in (self.ent_port, self.ent_ngl, self.ent_threads):
             w.configure(state=st)
+        self.cb_host.configure(state=st)
+        self.cb_preset.configure(state="disabled" if busy else "readonly")
+        self.cb_kv.configure(state="disabled" if busy else "readonly")
         self.chk_vision.configure(state=st)
         gen_state = "disabled" if self._generating else "normal"
         self.btn_img.configure(state=gen_state)
